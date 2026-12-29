@@ -334,7 +334,10 @@ export const register = (on) => {
 
   async function registerNow() {
     const id = await io.sessionId();
-    if (sid && sid !== id) mayRead.clear(); // another session now: the files handed to the old one are not its
+    if (sid && sid !== id) {
+      mayRead.clear(); // another session now: the files handed to the old one are not its
+      unstarted = false; open = []; allowedAt = 0; // what the old one waited for is not said in this one's topic
+    }
     if (sid && sid !== id && token) await close(); // a /clear: the old conversation is over
     let secret = "";
     try { secret = String(await io.read(cfg.secretFile)).trim(); } catch {}

@@ -823,6 +823,21 @@ ok(await until(() => /🔧 Bash: npm test/.test(latest(tprog) || "")) && await u
     ok(await until(() => got(STUCK_ALLOWED).length === 3) && !/Bash|第.題/.test(STUCK_ALLOWED), "a second dialog no hook was asked about, right after an allow → said, without naming a dialog");
     await close();
   }
+  // /clear while a phone message has not started and an allowed dialog waits: nothing in the new session's topic
+  {
+    const { X, topic, close } = await open();
+    say("left behind", topic);
+    await until(() => X.S.submits.length === 1);
+    X.S.state = waiting; await perm(X, ALLOW); perm(X, never);
+    const t0 = nextTopic;
+    await X.end("clear"); X.S.sid = `s-w${++n}`;
+    await until(() => nextTopic > t0 && /^💬 egret/.test(X.S.status || ""));
+    skip(61000); await sleep(TICKS);
+    ok(nextTopic > t0 && !of("sendMessage").some((s) => s.message_thread_id === nextTopic && [STUCK_SENT, STUCK_ALLOWED].includes(s.text)), "/clear with both pending → neither is said in the new session's topic");
+    await perm(X, ALLOW); skip(6000);
+    ok(await until(() => sentIn(nextTopic).some((s) => s.text === STUCK_ALLOWED)), "…the new session's own is (the old one's open hook does not hold it back)");
+    await close();
+  }
   // /myna:perm off: the real hook script abstains → nothing to say
   {
     const { X, got, close } = await open();
