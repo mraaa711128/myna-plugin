@@ -523,6 +523,16 @@ ok(await until(() => /🔧 Bash: npm test/.test(latest(tprog) || "")) && await u
   // a submitted prompt holds the next take until its turn starts: run that turn
   const submitted = async (fn) => { const n = X.S.submits.length; await fn(); const t = await until(() => X.S.submits[n], 8000); if (t) await X.turn(X.framed(t)); return t; };
 
+  // held back for a minute at the terminal: said for what the human sent, not for another session's message alone
+  for (const [who, send, want] of [["another session's message", () => peer("hello"), 0], ["the human's message", () => phone("hello"), 1], ]) {
+    const n = X.S.submits.length;
+    send(); await until(() => X.S.submits.length > n, 8000);
+    skip(61000); await sleep(500);
+    const said = () => F.progress.filter((x) => x.text === STUCK_SENT).length;
+    ok(X.S.submits.length === n + 1 && said() === want, `${who} not started after 60 s → ${want ? "said" : "nothing said"}`);
+    await X.turn(X.framed(X.S.submits[n] || ""));
+  }
+
   // another session's "!…" that would switch God mode: its quoted text, never a command, never a question
   for (const cmd of ["!myna:godmode on", "!myna:godmode-session on", "!myna:config godmode on", "！myna:godmode status", "!MYNA:GODMODE-SESSION off"]) {
     const runs = X.S.runs.length, execs = X.S.execs.length;
@@ -829,12 +839,15 @@ ok(await until(() => /🔧 Bash: npm test/.test(latest(tprog) || "")) && await u
     say("left behind", topic);
     await until(() => X.S.submits.length === 1);
     X.S.state = waiting; await perm(X, ALLOW); perm(X, never);
+    let late; const old = perm(X, new Promise((r) => { late = r; }), { session_id: X.S.sid });
     const t0 = nextTopic;
     await X.end("clear"); X.S.sid = `s-w${++n}`;
     await until(() => nextTopic > t0 && /^💬 egret/.test(X.S.status || ""));
     skip(61000); await sleep(TICKS);
     ok(nextTopic > t0 && !of("sendMessage").some((s) => s.message_thread_id === nextTopic && [STUCK_SENT, STUCK_ALLOWED].includes(s.text)), "/clear with both pending → neither is said in the new session's topic");
-    await perm(X, ALLOW); skip(6000);
+    late(ALLOW); await old; skip(10000); await sleep(TICKS);
+    ok(!sentIn(nextTopic).some((s) => s.text === STUCK_ALLOWED), "…nor when the old session's hook answers allow after the switch");
+    await perm(X, ALLOW, { session_id: X.S.sid }); skip(6000);
     ok(await until(() => sentIn(nextTopic).some((s) => s.text === STUCK_ALLOWED)), "…the new session's own is (the old one's open hook does not hold it back)");
     await close();
   }

@@ -234,6 +234,7 @@ export const register = (on) => {
   let unstarted = false;  // a phone message (not a command) went in and no turn at all has started since
   let open = [];          // {agent}: permission hooks still running, one per dialog ("" = the main loop)
   let allowedAt = 0;      // when a permission hook last answered "allow" (0: none since the session last waited)
+  let allowedIn = null;   // …and in which session (a hook of the one before a /clear may answer late)
   let pendingCmd = null;  // {mark, name, at}: a phone command that printed nothing — a turn or nothing to come
   let submitted = [];     // {text, origin, at}: prompts submitted while idle, oldest first, until their turn starts
   let peerSent = new Set(); // texts in `sent` made only of other sessions' messages (their turn is not a person's)
@@ -415,7 +416,8 @@ export const register = (on) => {
   function submitText(msgs) {
     const text = msgs.map((m) => (m.via === "session" ? peerText(m) : `[Telegram${m.from ? ` · ${m.from}` : ""}] ${replyLine(m.reply_to)}${m.text}`)).join("\n\n");
     const forget = () => { if (sent.includes(text)) unstarted = false; sent = sent.filter((t) => t !== text); peerSent.delete(text); };
-    sent.push(text); sentAt = now(); unstarted = true;
+    sent.push(text); sentAt = now();
+    unstarted = msgs.some((m) => m.via !== "session"); // only other sessions' messages: not something the human waits for
     if (msgs.every((m) => m.via === "session")) peerSent.add(text);
     io.submit(text).then((res) => { if (res?.drop) forget(); }, forget);
   }
@@ -434,6 +436,7 @@ export const register = (on) => {
   // event name an older CLI does not know (session.state, 2.1.333) keeps the whole mod from loading; there
   // info() has no state (or does not exist) and nothing is said.
   async function checkAllowed() {
+    if (allowedIn && allowedIn !== sid) { allowedAt = 0; allowedIn = null; }
     if (!allowedAt && !open.length) return;
     let state;
     try { state = (await io.info())?.state; } catch {}
@@ -745,7 +748,7 @@ export const register = (on) => {
     open.push(o);
     try {
       const r = await next(e);
-      if (r?.decision?.behavior === "allow") allowedAt = now();
+      if (r?.decision?.behavior === "allow") { allowedAt = now(); allowedIn = e.session_id || null; }
       return r;
     } finally { open = open.filter((x) => x !== o); }
   });
