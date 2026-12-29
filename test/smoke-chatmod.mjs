@@ -14,22 +14,28 @@
 // !usage / ！cost answered from $.session.usage(); another built-in run bare refused; no text and no turn → said so);
 // /myna:nick and /myna:chat off|on; a
 // relay restart (tokens gone) re-registers by itself; a resume keeps the renamed nick; a /clear
-// registers the new session; no relay / no secret just shows in the status line.
+// registers the new session; no relay / no secret just shows in the status line; a phone message that starts
+// no turn within 60 s, and a permission dialog still open after a hook's "allow", are said on the phone once;
+// a turn an API error ended says so.
 import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import os from "node:os";
 import fs from "node:fs";
-import { register, birdFor, slimInput, turnSource, replyLine } from "../hooks/chat-mod.mjs";
+import { register, birdFor, slimInput, turnSource, replyLine, STUCK_SENT, STUCK_ALLOWED, TURN_ERROR } from "../hooks/chat-mod.mjs";
 
 const relayPath = fileURLToPath(new URL("../src/relay.mjs", import.meta.url));
 let failed = 0;
 const ok = (c, m) => { console.log(`${c ? "✅" : "❌"} ${m}`); if (!c) failed++; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const watchdog = setTimeout(() => { console.error("❌ TIMEOUT — smoke did not finish in 120s"); process.exit(1); }, 120000);
+const watchdog = setTimeout(() => { console.error("❌ TIMEOUT — smoke did not finish in 180s"); process.exit(1); }, 180000);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "myna-chatmod-test-"));
 const until = async (fn, ms = 5000) => { for (let t = 0; t < ms; t += 50) { const v = await fn(); if (v) return v; await sleep(50); } return fn(); };
+// the mod reads the time from Date.now(): skip(ms) moves it on in this process (the relay is another process)
+const realNow = Date.now; let skew = 0;
+Date.now = () => realNow() + skew;
+const skip = (ms) => { skew += ms; };
 // God mode's files, all in the temp dir: the relay and the scripts the mod runs never read or write ~/.myna's
 const REPO = fileURLToPath(new URL("..", import.meta.url)).replace(/[\\/]$/, "");
 const GOD_ENV = { MYNA_ENV: path.join(tmp, "no-such-env"), MYNA_GODMODE_FILE: path.join(tmp, "godmode"), MYNA_GODMODE_UNSENT_FILE: path.join(tmp, "godmode-unsent.jsonl"), MYNA_GODMODE_SESSIONS_DIR: path.join(tmp, "godmode-sessions"), MYNA_AUTOPILOT_FILE: path.join(tmp, "autopilot") };
@@ -89,7 +95,7 @@ const ROOT = "/work/example-app";
 // repo: what $.session.repo() answers ({root, remote}); the stub leaves it out unless given (an older CLI)
 // pluginRoot / noProcess: $.plugin.root and $.process.run (the mod runs scripts/godmode.mjs for the phone's
 // !myna:godmode-session) — the script runs under this node with the God mode files in the temp dir (GOD_ENV)
-function engine({ sid, env = {}, interactive = true, store = new Map(), root = ROOT, repo, pluginRoot = "/x", noProcess = false }) {
+function engine({ sid, env = {}, interactive = true, store = new Map(), root = ROOT, repo, pluginRoot = "/x", noProcess = false, info }) {
   const hooks = [];
   register((event, a, b) => { const [match, hook] = b ? [a, b] : [null, a]; hooks.push({ event, match, hook }); return { catch() { return this; } }; });
   const S = { sid, status: undefined, submits: [], runs: [], execs: [], timers: new Set(), store, posts: [], repo };
@@ -105,6 +111,7 @@ function engine({ sid, env = {}, interactive = true, store = new Map(), root = R
     fs: { read: async (p) => fs.readFileSync(p, "utf8") },
     session: {
       ...(repo ? { repo: async () => S.repo } : {}),
+      ...(info ? { info: async () => info(S) } : {}), // left out unless given, like a CLI without $.session.info
       id: async () => S.sid, root: async () => root, cwd: async () => root,
       usage: async () => ({ startedAt: 0, context: { tokens: 84000, window: 200000, percent: 42 }, rateLimits: [{ kind: "five_hour", percentUsed: 23.5, resetsAt: "2026-10-17T07:00:00Z" }, { kind: "seven_day", percentUsed: 7 }], cost: { usd: 1.234 } }),
     },
@@ -122,6 +129,7 @@ function engine({ sid, env = {}, interactive = true, store = new Map(), root = R
         if (command === "compact") return { text: "Compacted." };
         if (command === "model") return { text: `Set model to ${args}` };
         if (command === "probe:hello" || command === "probe:panel") return {};
+        if (command === "probe:held") return new Promise(() => {});
         throw new Error(`myna: $.command.run: no command named /${command} in this session`);
       },
     },
@@ -485,7 +493,7 @@ ok(await until(() => /🔧 Bash: npm test/.test(latest(tprog) || "")) && await u
   const unsentLines = () => { try { return fs.readFileSync(GOD_ENV.MYNA_GODMODE_UNSENT_FILE, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
   // a fake relay: what the mod's own calls need, and every answer the test wants to give (the real relay's side
   // of the "godmode-session" question is test/smoke-godmode.mjs and, in tree mode, test/smoke-tree.mjs)
-  const F = { inbox: [], asks: [], cancels: [], notices: [], progress: [], answers: new Map(), notifyStatus: 200, n: 0 };
+  const F = { inbox: [], asks: [], cancels: [], notices: [], progress: [], answers: new Map(), polled: new Set(), notifyStatus: 200, n: 0 };
   const fake = http.createServer((req, res) => {
     const json = (o, code = 200) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
     let body = ""; req.on("data", (c) => (body += c));
@@ -495,7 +503,7 @@ ok(await until(() => /🔧 Bash: npm test/.test(latest(tprog) || "")) && await u
       if (p === "/chat/take") return json({ messages: F.inbox.splice(0, 1), queued: F.inbox.length });
       if (p === "/chat/progress") { F.progress.push(b); return json({}); }
       if (p === "/ask") { F.asks.push(b); return json({ request_id: `a${++F.n}` }); }
-      if (p.startsWith("/answer/")) { const id = p.split("/").pop(); if (F.answers.has(id)) { const a = F.answers.get(id); F.answers.delete(id); return json(a); } return setTimeout(() => json({ kind: "pending" }), 100); }
+      if (p.startsWith("/answer/")) { const id = p.split("/").pop(); F.polled.add(id);if (F.answers.has(id)) { const a = F.answers.get(id); F.answers.delete(id); return json(a); } return setTimeout(() => json({ kind: "pending" }), 100); }
       if (p.startsWith("/cancel/")) { F.cancels.push(p.split("/").pop()); return json({ cancelled: true }); }
       if (p === "/notify") { F.notices.push(b); return setTimeout(() => json(F.notifyStatus === 200 ? { ok: true } : { error: "refused" }, F.notifyStatus), F.notifyDelay || 0); }
       json({});
@@ -514,6 +522,16 @@ ok(await until(() => /🔧 Bash: npm test/.test(latest(tprog) || "")) && await u
   const nextReply = async (fn) => { const n = replies().length; await fn(); return until(() => replies()[n], 8000); };
   // a submitted prompt holds the next take until its turn starts: run that turn
   const submitted = async (fn) => { const n = X.S.submits.length; await fn(); const t = await until(() => X.S.submits[n], 8000); if (t) await X.turn(X.framed(t)); return t; };
+
+  // held back for a minute at the terminal: said for what the human sent, not for another session's message alone
+  for (const [who, send, want] of [["another session's message", () => peer("hello"), 0], ["the human's message", () => phone("hello"), 1], ]) {
+    const n = X.S.submits.length;
+    send(); await until(() => X.S.submits.length > n, 8000);
+    skip(61000); await sleep(500);
+    const said = () => F.progress.filter((x) => x.text === STUCK_SENT).length;
+    ok(X.S.submits.length === n + 1 && said() === want, `${who} not started after 60 s → ${want ? "said" : "nothing said"}`);
+    await X.turn(X.framed(X.S.submits[n] || ""));
+  }
 
   // another session's "!…" that would switch God mode: its quoted text, never a command, never a question
   for (const cmd of ["!myna:godmode on", "!myna:godmode-session on", "!myna:config godmode on", "！myna:godmode status", "!MYNA:GODMODE-SESSION off"]) {
@@ -596,12 +614,14 @@ ok(await until(() => /🔧 Bash: npm test/.test(latest(tprog) || "")) && await u
     phone("!myna:godmode-session on");
     await until(() => F.asks.length === n + 1, 8000);
     const id1 = `a${F.n}`;
+    await until(() => F.polled.has(id1)); // the mod has the question's id by now: it waits for the answer
     r = await nextReply(() => phone("!myna:godmode-session off"));
     ok(F.cancels.includes(id1) && /收回/.test(r || ""), "\"off\" while the question waits → the question is retracted too");
     n = F.asks.length;
     phone("!myna:godmode-session on");
     await until(() => F.asks.length === n + 1, 8000);
     const id2 = `a${F.n}`;
+    await until(() => F.polled.has(id2));
     await X.end("clear");
     F.answers.set(id2, { kind: "selection", value: "✅ 開" });
     await sleep(800);
@@ -684,6 +704,194 @@ ok(await until(() => /🔧 Bash: npm test/.test(latest(tprog) || "")) && await u
     const told = await until(() => sentIn(topicZ).find((s) => /手機開不了；請在那個 session 的終端機打/.test(s.text || "")), 10000);
     ok(!!told && !fs.existsSync(flagOf(ZS)) && !of("sendMessage").some((b) => b.reply_markup && /開 God mode/.test(b.text || "")), "real relay without tree mode: !myna:godmode-session on → no question on the phone, \"use the terminal\", nothing turned on");
     await Z.end(); Z.stop();
+  }
+}
+
+// 9c) the session waits for a person at the terminal and the phone could not tell (v0.30.0)
+{
+  let n = 0;
+  // a session of its own per case: engine + its topic + the lines the phone got there
+  const open = async (opts = {}) => {
+    const t0 = nextTopic, sid = `s-w${++n}`;
+    const X = engine({ sid, info: (S) => ({ state: S.state }), ...opts });
+    await X.start();
+    await until(() => nextTopic > t0 && /^💬 egret/.test(X.S.status || "")); // the mod has its token
+    const topic = nextTopic;
+    const got = (text) => sentIn(topic).filter((s) => s.text === text);
+    return { X, topic, got, close: async () => { await X.end(); X.stop(); } };
+  };
+  const TICKS = 500; // the stub's poll timer runs every 100 ms: several polls
+  const waiting = { status: "waiting", waitingFor: "permission prompt" }, busy = { status: "busy" };
+  const never = new Promise(() => {});
+  const ALLOW = { decision: { behavior: "allow" } };
+  const perm = (X, result, extra = {}) => X.fire("classic.PermissionRequest", { tool_name: "Bash", tool_input: {}, ...extra }, result);
+
+  // B: a phone message went in and nothing started
+  {
+    const { X, topic, got, close } = await open();
+    say("anyone there?", topic);
+    await until(() => X.S.submits.length === 1);
+    skip(55000); await sleep(TICKS);
+    ok(got(STUCK_SENT).length === 0, "a phone message not started after 55 s → nothing said yet");
+    skip(6000);
+    const a = await until(() => got(STUCK_SENT)[0]);
+    ok(a && !a.disable_notification, "…after 60 s → one line on the phone, with a push");
+    skip(120000); await sleep(TICKS);
+    ok(got(STUCK_SENT).length === 1, "…only one, however long it stays that way");
+    ok(X.S.submits.length === 1, "…and the message is not submitted again");
+    const starts = X.S.posts.filter((p) => p.url.endsWith("/chat/progress")).map((p) => JSON.parse(p.body)).filter((b) => b.event === "start");
+    ok(starts.length === 1 && starts[0].origin === "background", "…reported as \"background\": it never counts as a person typing (tree mode's auto-reply count)");
+    // the dialog is closed: the held message starts by itself, the next ones flow
+    await X.turn(X.framed(X.S.submits[0]), { answer: "I am" });
+    ok(await until(() => got("I am").length === 1), "…the dialog gone, its turn is reported as usual");
+    // started in time, a long turn → nothing
+    say("a long job", topic);
+    await until(() => X.S.submits.length === 2);
+    skip(30000);
+    await X.fire("turn.start", { text: X.framed(X.S.submits[1]), turnId: "long" });
+    skip(300000); await sleep(TICKS);
+    await X.fire("turn.complete", { answer: "long done", durationMs: 1, isAborted: false, turnId: "long", reason: "answer" });
+    skip(120000); await sleep(TICKS);
+    ok(got(STUCK_SENT).length === 1, "started within 60 s → nothing said, however long the turn runs");
+    // a turn started, only its text was not recognized as this message → nothing
+    say("odd framing", topic);
+    await until(() => X.S.submits.length === 3);
+    await X.turn("some other framing entirely");
+    skip(61000); await sleep(TICKS);
+    ok(got(STUCK_SENT).length === 1, "some turn started since (its text did not match) → nothing said");
+    // a command is not a message: one that never comes back (held by a dialog) is given up on as before
+    say("!probe:held x", topic);
+    await until(() => X.S.runs.at(-1) === "probe:held x");
+    skip(61000); await sleep(TICKS);
+    ok(got(STUCK_SENT).length === 1, "a !command that starts nothing → not this line");
+    await close();
+  }
+
+  // A: a permission hook said "allow", the dialog is still open
+  {
+    const { X, got, close } = await open();
+    X.S.state = waiting;
+    const r = await perm(X, ALLOW);
+    ok(r === ALLOW, "the permission hook's answer goes back exactly as it was");
+    skip(3000); await sleep(TICKS);
+    ok(got(STUCK_ALLOWED).length === 0, "allowed 3 s ago, still waiting → nothing said yet");
+    skip(3000);
+    const a = await until(() => got(STUCK_ALLOWED)[0]);
+    ok(a && !a.disable_notification, "…after 5 s → one line on the phone, with a push");
+    skip(60000); await sleep(TICKS);
+    ok(got(STUCK_ALLOWED).length === 1, "…only one for this dialog");
+    // the usual case: the allow worked
+    X.S.state = busy; await sleep(TICKS);
+    X.S.state = waiting; await perm(X, ALLOW); X.S.state = busy;
+    skip(10000); await sleep(TICKS);
+    X.S.state = waiting; await sleep(TICKS); // a later wait of another kind, long after
+    ok(got(STUCK_ALLOWED).length === 1, "the session went on after the allow → nothing, nor at a later wait nobody allowed");
+    // waiting on something else than a permission dialog
+    X.S.state = { status: "waiting", waitingFor: "input needed" }; await perm(X, ALLOW);
+    skip(10000); await sleep(TICKS);
+    ok(got(STUCK_ALLOWED).length === 1, "waiting for an answer to a question, not for a permission → nothing");
+    X.S.state = busy; await sleep(TICKS);
+    // denied / the hook that throws
+    X.S.state = waiting; await perm(X, { decision: { behavior: "deny" } });
+    const thrown = await perm(X, Promise.reject(new Error("beneath"))).then(() => null, (e) => e.message);
+    skip(10000); await sleep(TICKS);
+    ok(got(STUCK_ALLOWED).length === 1 && thrown === "beneath", "denied, or a hook that failed (its error passed on) → nothing");
+    X.S.state = busy; await sleep(TICKS);
+    await close();
+  }
+  // the phone's question still open; the terminal answering first (that hook never settles)
+  {
+    const { X, got, close } = await open();
+    X.S.state = waiting;
+    perm(X, never);
+    skip(60000); await sleep(TICKS);
+    ok(got(STUCK_ALLOWED).length === 0, "the phone's question not answered yet → nothing");
+    // two dialogs: the first allowed, the second (with a hook of its own) comes up between two polls
+    await perm(X, ALLOW);
+    skip(10000); await sleep(TICKS);
+    ok(got(STUCK_ALLOWED).length === 0, "one allowed while another question is still open on the phone → nothing");
+    // the open one was answered at the terminal: its next(e) never returns. The next step, all between two
+    // polls, brings a second dialog the phone can still answer
+    await X.fire("turn.step", { turnId: "t", index: 1 }, { answer: "", toolUses: [], stopReason: "tool_use" });
+    let answer; perm(X, new Promise((r) => { answer = r; }));
+    skip(10000); await sleep(TICKS);
+    ok(got(STUCK_ALLOWED).length === 0, "…the next step's dialog, still open on the phone → nothing");
+    answer(ALLOW); await sleep(20);
+    skip(6000);
+    ok(await until(() => got(STUCK_ALLOWED).length === 1), "…allowed there and still waiting → said (the hook left behind by the terminal's answer does not hold it back)");
+    // another agent's step does not end the main loop's dialog, nor the other way round
+    X.S.state = busy; await sleep(TICKS); X.S.state = waiting;
+    perm(X, never); perm(X, never, { agent_id: "sub1" });
+    await perm(X, ALLOW);
+    await X.fire("turn.step", { turnId: "s", index: 1, agentId: "sub1" }, { answer: "", toolUses: [], stopReason: "tool_use" });
+    skip(10000); await sleep(TICKS);
+    ok(got(STUCK_ALLOWED).length === 1, "a subagent's next step ends only its own dialogs");
+    await X.fire("turn.complete", { answer: "", durationMs: 1, isAborted: false, turnId: "t", reason: "answer" });
+    ok(await until(() => got(STUCK_ALLOWED).length === 2), "…the main turn's end ends the main loop's");
+    // allowed and gone on; before the next poll a dialog without a hook comes up → said, not which one
+    X.S.state = busy; await sleep(TICKS); X.S.state = waiting;
+    await perm(X, ALLOW);
+    skip(6000);
+    ok(await until(() => got(STUCK_ALLOWED).length === 3) && !/Bash|第.題/.test(STUCK_ALLOWED), "a second dialog no hook was asked about, right after an allow → said, without naming a dialog");
+    await close();
+  }
+  // /clear while a phone message has not started and an allowed dialog waits: nothing in the new session's topic
+  {
+    const { X, topic, close } = await open();
+    say("left behind", topic);
+    await until(() => X.S.submits.length === 1);
+    X.S.state = waiting; await perm(X, ALLOW); perm(X, never);
+    let late; const old = perm(X, new Promise((r) => { late = r; }), { session_id: X.S.sid });
+    const t0 = nextTopic;
+    await X.end("clear"); X.S.sid = `s-w${++n}`;
+    await until(() => nextTopic > t0 && /^💬 egret/.test(X.S.status || ""));
+    skip(61000); await sleep(TICKS);
+    ok(nextTopic > t0 && !of("sendMessage").some((s) => s.message_thread_id === nextTopic && [STUCK_SENT, STUCK_ALLOWED].includes(s.text)), "/clear with both pending → neither is said in the new session's topic");
+    late(ALLOW); await old; skip(10000); await sleep(TICKS);
+    ok(!sentIn(nextTopic).some((s) => s.text === STUCK_ALLOWED), "…nor when the old session's hook answers allow after the switch");
+    await perm(X, ALLOW, { session_id: X.S.sid }); skip(6000);
+    ok(await until(() => sentIn(nextTopic).some((s) => s.text === STUCK_ALLOWED)), "…the new session's own is (the old one's open hook does not hold it back)");
+    await close();
+  }
+  // /myna:perm off: the real hook script abstains → nothing to say
+  {
+    const { X, got, close } = await open();
+    const off = path.join(tmp, "permission-off"); fs.writeFileSync(off, "off\n");
+    const run = (env) => { const r = spawnSync(process.execPath, [path.join(REPO, "scripts", "permission-request.mjs")], { env: { ...process.env, ...GOD_ENV, MYNA_RELAY_URL: "http://127.0.0.1:9", MYNA_PERMISSION_FILE: off, ...env }, input: JSON.stringify({ session_id: "s-perm", tool_name: "Bash", tool_input: { command: "ls" }, cwd: ROOT }), encoding: "utf8" }); return r.stdout ? JSON.parse(r.stdout).hookSpecificOutput : {}; };
+    X.S.state = waiting;
+    const r = run({}); await perm(X, r);
+    skip(10000); await sleep(TICKS);
+    ok(!r.decision && got(STUCK_ALLOWED).length === 0, "/myna:perm off → the hook abstains, nothing said");
+    // God mode's own allow counts as one
+    const on = path.join(tmp, "godmode-on"); fs.writeFileSync(on, "");
+    const g = run({ MYNA_GODMODE_FILE: on }); await perm(X, g);
+    skip(6000);
+    ok(g.decision?.behavior === "allow" && await until(() => got(STUCK_ALLOWED).length === 1), "God mode's automatic allow, still waiting → said");
+    await close();
+  }
+  // an older CLI: no $.session.info, or an info without state → nothing said, chat as usual
+  for (const [what, info] of [["no $.session.info", undefined], ["info() without state", () => ({})], ["info() that throws", () => { throw new Error("no"); }]]) {
+    const { X, topic, got, close } = await open({ info });
+    await perm(X, ALLOW);
+    skip(10000); await sleep(TICKS);
+    say("still chatting?", topic);
+    const inn = await until(() => X.S.submits.length === 1);
+    ok(inn && got(STUCK_ALLOWED).length === 0, `${what} → nothing said, the chat goes on`);
+    await X.turn(X.framed(X.S.submits[0] || ""));
+    await close();
+  }
+
+  // a turn an API error ended
+  {
+    const { X, got, close } = await open();
+    const end = async (answer, reason) => { await X.fire("turn.start", { text: "go", turnId: "e" }); await X.fire("turn.complete", { answer, durationMs: 1, isAborted: reason === "aborted", turnId: "e", reason }); };
+    await end("", "error");
+    const a = await until(() => got(TURN_ERROR)[0]);
+    ok(a && !a.disable_notification, "a turn ended by an API error with no answer → said why, with a push");
+    await end("", "answer"); await end("", "aborted"); await end("half an answer", "error"); await end("fine", "answer");
+    await until(() => got("fine").length === 1);
+    ok(got(TURN_ERROR).length === 1 && got("half an answer").length === 1, "a normal end, an interruption, an answer that is there → as before");
+    await close();
   }
 }
 

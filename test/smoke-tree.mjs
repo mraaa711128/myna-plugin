@@ -422,6 +422,10 @@ try {
   for (let i = 0; i < 4; i++) await sendAs(P, "finch", "wren@t", `n${i}`);
   s = await sendAs(P, "finch", "wren@t", "n5");
   ok(s.reason === "needs_human", "the 5th automatic message of a pair → needs_human");
+  // what the chat mod posts for "the terminal is waiting for you" (v0.30.0, alertPhone): nobody typed
+  for (const [r, t] of [[P, tok.finch], [T, tok.wren]]) { await api(r, "/chat/progress", { event: "start", origin: "background" }, t); await api(r, "/chat/progress", { event: "done", text: "⏳" }, t); }
+  s = await sendAs(P, "finch", "wren@t", "after the mod's own line");
+  ok(s.reason === "needs_human", "the chat mod's own line at both ends (origin background) → the count goes on, still held");
   await api(P, "/chat/progress", { event: "start", origin: "terminal", prompt: "hi" }, tok.finch);
   s = await sendAs(P, "finch", "wren@t", "after typing at p");
   ok(s.reason === "needs_human" && /自動來回/.test(s.error), "typing in finch frees p's end only — t's end still counts 4 and holds");

@@ -8,7 +8,8 @@
 // the human sent as a Telegram reply goes in with the message it replied to, quoted (replyLine).
 // Every turn — started from the phone, at the terminal, or by nobody typing (a background notification,
 // another session, a plugin) — is reported as it runs (tool calls, interim text, the final answer); the
-// relay turns that into one progress message edited in place + the answer.
+// relay turns that into one progress message edited in place + the answer. When the session waits for a person
+// at the terminal and the phone could not tell, it says so there (STUCK_SENT, STUCK_ALLOWED).
 //
 // Settings (process env first, then ~/.myna/.env, like the relay and the hook scripts):
 //   MYNA_CHAT=on|off       the default for this session (otherwise: on for a terminal / VS Code
@@ -49,6 +50,16 @@ const USAGE_NAMES = new Set(["usage", "cost", "context", "status", "用量"]);
 const BUILTIN_BARE_OK = new Set(["compact", "clear", "exit"]);
 // a command that printed nothing and started no turn within this long: the phone is told so
 const CMD_QUIET_MS = 5000;
+// The session waits for a person at the terminal and the phone cannot tell (v0.30.0) — one pushed line each:
+// a phone message went in and no turn started within SENT_QUIET_MS while idle (a terminal dialog holds it back)…
+const SENT_QUIET_MS = 60000;
+export const STUCK_SENT = "⏳ 你的訊息已經送進 session，但 60 秒還沒開始處理。終端機可能有視窗在等你（例如換帳號確認、登入），請回終端機看。";
+// …or a permission hook answered "allow" and a permission dialog is still open ALLOW_QUIET_MS later (some
+// dialogs take no hook's answer). Which dialog is not said: the API does not tie an allow to the open one
+const ALLOW_QUIET_MS = 5000;
+export const STUCK_ALLOWED = "⚠️ myna 已回覆允許，但終端機還有確認框在等。有些確認只能在終端機按，請回去看。";
+// a turn an API error ended without an answer: said instead of a bare "完成"
+export const TURN_ERROR = "⚠️ 這回合因 API 錯誤中斷（可能是登入到期、額度用完或連線問題），請回終端機看。";
 // /myna:chat is kept as an alias of /myna:config chat for a while (until 0.25.0 and at least 30 days)
 const CHAT_ALIAS_HINT = "提示：/myna:chat 之後會移除，請改用 /myna:config chat on|off";
 const CHAT_ALIAS_HINT_PHONE = "提示：!myna:chat 之後會移除，請改用 !myna:config chat on|off";
@@ -220,6 +231,10 @@ export const register = (on) => {
   let inTurn = false;     // a main-loop turn is running
   let sent = [];          // texts we submitted (or a command's <command-name> mark) that have not started a turn yet
   let sentAt = 0;
+  let unstarted = false;  // a phone message (not a command) went in and no turn at all has started since
+  let open = [];          // {agent}: permission hooks still running, one per dialog ("" = the main loop)
+  let allowedAt = 0;      // when a permission hook last answered "allow" (0: none since the session last waited)
+  let allowedIn = null;   // …and in which session (a hook of the one before a /clear may answer late)
   let pendingCmd = null;  // {mark, name, at}: a phone command that printed nothing — a turn or nothing to come
   let submitted = [];     // {text, origin, at}: prompts submitted while idle, oldest first, until their turn starts
   let peerSent = new Set(); // texts in `sent` made only of other sessions' messages (their turn is not a person's)
@@ -320,7 +335,10 @@ export const register = (on) => {
 
   async function registerNow() {
     const id = await io.sessionId();
-    if (sid && sid !== id) mayRead.clear(); // another session now: the files handed to the old one are not its
+    if (sid && sid !== id) {
+      mayRead.clear(); // another session now: the files handed to the old one are not its
+      unstarted = false; open = []; allowedAt = 0; // what the old one waited for is not said in this one's topic
+    }
     if (sid && sid !== id && token) await close(); // a /clear: the old conversation is over
     let secret = "";
     try { secret = String(await io.read(cfg.secretFile)).trim(); } catch {}
@@ -372,7 +390,11 @@ export const register = (on) => {
           replyToPhone(`✅ !${name} 已在終端機執行,但它沒有文字結果可以傳回來。`);
         }
       }
-      if (!inTurn && sent.length && now() - sentAt > 60000) sent = []; // idle and it never started: give up on it
+      await checkAllowed();
+      if (!inTurn && sent.length && now() - sentAt > SENT_QUIET_MS) { // idle and it never started: give up on it
+        sent = []; // not sent again: Claude Code still holds it and starts it once the dialog is gone
+        if (unstarted) { unstarted = false; alertPhone(STUCK_SENT); }
+      }
       if (inTurn || sent.length) return; // one message per idle moment; the rest wait at the relay
       let r;
       try { r = await call("/chat/take", { max: TAKE_MAX }, token); } catch { token = null; return backoff("relay 沒有回應"); }
@@ -393,8 +415,9 @@ export const register = (on) => {
   // phone messages → one prompt; one the human sent as a Telegram reply carries the message it replied to
   function submitText(msgs) {
     const text = msgs.map((m) => (m.via === "session" ? peerText(m) : `[Telegram${m.from ? ` · ${m.from}` : ""}] ${replyLine(m.reply_to)}${m.text}`)).join("\n\n");
-    const forget = () => { sent = sent.filter((t) => t !== text); peerSent.delete(text); };
+    const forget = () => { if (sent.includes(text)) unstarted = false; sent = sent.filter((t) => t !== text); peerSent.delete(text); };
     sent.push(text); sentAt = now();
+    unstarted = msgs.some((m) => m.via !== "session"); // only other sessions' messages: not something the human waits for
     if (msgs.every((m) => m.via === "session")) peerSent.add(text);
     io.submit(text).then((res) => { if (res?.drop) forget(); }, forget);
   }
@@ -402,6 +425,26 @@ export const register = (on) => {
   function replyToPhone(text) {
     progress({ event: "start", origin: "phone" });
     progress({ event: "done", text });
+  }
+  // a line nobody asked for: "background", so tree mode does not take it for a person typing (the per-pair
+  // auto-reply count goes on). Sent mid-turn it is a message of its own; the turn's tool count starts over
+  function alertPhone(text) {
+    progress({ event: "start", origin: "background" });
+    progress({ event: "done", text });
+  }
+  // A permission hook said "allow", yet a permission dialog still waits: say so, once. Polled, because an
+  // event name an older CLI does not know (session.state, 2.1.333) keeps the whole mod from loading; there
+  // info() has no state (or does not exist) and nothing is said.
+  async function checkAllowed() {
+    if (allowedIn && allowedIn !== sid) { allowedAt = 0; allowedIn = null; }
+    if (!allowedAt && !open.length) return;
+    let state;
+    try { state = (await io.info())?.state; } catch {}
+    if (!state) return;
+    if (state.status !== "waiting") { open = []; allowedAt = 0; return; }
+    if (state.waitingFor !== "permission prompt" || open.length || !allowedAt || now() - allowedAt < ALLOW_QUIET_MS) return;
+    allowedAt = 0;
+    alertPhone(STUCK_ALLOWED);
   }
   // "!name args" from the phone: run /name as if typed at the terminal. A prompt command (a skill, a
   // markdown command) starts a turn, reported as usual; a local one (/compact) prints text, which goes
@@ -593,6 +636,7 @@ export const register = (on) => {
       pluginRoot: () => $.plugin.root,
       list: () => $.command.list(),
       usage: () => $.session.usage(),
+      info: () => $.session.info(),
       every: (ms, fn) => $.clock.every(ms, fn),
       storeGet: (k) => $.store.get(k),
       storeSet: (k, v) => $.store.set(k, v),
@@ -672,7 +716,7 @@ export const register = (on) => {
     // a turn started from the phone never passes prompt.submit (our own $.prompt.submit skips our hooks):
     // refresh here too, or a session used only from the phone would look dead after 30 days
     refreshState();
-    inTurn = true;
+    inTurn = true; unstarted = false;
     const text = String(e.text || "");
     // our own prompt: the engine frames it ("The myna plugin sent a message: …"), so look for the text
     // we sent (the hook that submitted it can't mark it at prompt.submit — that frame is skipped)
@@ -695,7 +739,22 @@ export const register = (on) => {
     return r;
   });
 
+  // Permission dialogs, only listened to: what next(e) settles on goes back as it is. A dialog answered at the
+  // terminal first never settles its hook here — the same loop's next step, or its turn's end, says it is over
+  // (every tool of the step before has its result), and so does a session that no longer waits (checkAllowed)
+  const dialogsOver = (agentId) => { open = open.filter((o) => o.agent !== (agentId || "")); };
+  on("classic.PermissionRequest", async ($, e, next) => {
+    const o = { agent: e.agent_id || "" };
+    open.push(o);
+    try {
+      const r = await next(e);
+      if (r?.decision?.behavior === "allow") { allowedAt = now(); allowedIn = e.session_id || null; }
+      return r;
+    } finally { open = open.filter((x) => x !== o); }
+  });
+
   on("turn.step", async function* ($, e, next) {
+    dialogsOver(e.agentId);
     const r = yield* next(e);
     // the main loop's steps only: a subagent's run is one Agent line already
     if (!e.agentId && r?.toolUses?.length) {
@@ -705,11 +764,13 @@ export const register = (on) => {
   });
 
   on("turn.complete", async ($, e, next) => {
+    dialogsOver(e.agentId);
     const r = await next(e);
     if (!e.agentId) {
       inTurn = false;
+      const answer = String(e.answer || "");
       // the relay takes up to 256 KB of JSON; an answer longer than this is cut (it goes out in 4000-char parts)
-      progress({ event: "done", text: String(e.answer || "").slice(0, 100000), interrupted: !!e.isAborted });
+      progress({ event: "done", text: e.reason === "error" && !answer.trim() ? TURN_ERROR : answer.slice(0, 100000), interrupted: !!e.isAborted });
     }
     return r;
   });

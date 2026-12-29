@@ -18,12 +18,13 @@
 //   (pending+queued, nothing on the phone or the own bot, sent with the "held" line once back, the answer
 //   back; a forwarded one waits past the grace; an edge restart keeps them; over the cap → unreachable;
 //   MYNA_UPSTREAM_HOLD=off → the old way; env wins over the file; an unreadable file is the default;
-//   /myna:hold status counts them)
+//   /myna:hold status counts them)   11 ✅ tapped for a session on an edge whose dialog stays open: one line on
+//   the hub's phone (the real chat mod + permission hook)
 // MYNA_TEST_ROOT=<another checkout> runs the same checks against that code (0.20.4 → 3, 6, 7, 10 must fail).
 import http from "node:http";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -346,6 +347,47 @@ if (process.env.MYNA_OLD_ROOT) {
   ok(reg.status === 200 && codes.filter((c) => c === 200).length === 5 && codes.filter((c) => c === 429).length === 3, `9: the hub itself takes 5 posts a second from a remote session and answers 429 to the rest (${codes.join(",")})`);
   const cross = await req(`${RP}/chat/take`, { method: "POST", headers: { authorization: `Bearer ${MBP.token}`, "x-myna-chat-token": reg.json?.token }, body: {} });
   ok(cross.status === 401, `9: another machine's token cannot use that session's chat token (${cross.status})`);
+}
+
+// === 11. a session on an edge: ✅ tapped on the hub's phone, the terminal's dialog still open (v0.30.0) =========
+// the real chat mod on a stub `$` (its relay is the edge) and the real permission hook script beneath it
+{
+  const { register, STUCK_ALLOWED } = await import(pathToFileURL(src("hooks", "chat-mod.mjs")).href);
+  const hooks = {}, timers = [], store = new Map(), d = dirOf("mbp");
+  let state = { status: "busy" }, shown = "";
+  register((event, a, b) => { if (!b) hooks[event] = a; return { catch() { return this; } }; });
+  const env = { ...homeOf(d), MYNA_ENV: path.join(d, ".env"), RELAY_PORT: String(EM), MYNA_RELAY_SECRET_FILE: path.join(d, "relay-secret"), MYNA_CHAT_NICK: "wren" };
+  const $ = {
+    plugin: { root: ROOT },
+    http: { fetch: async (url, init = {}) => { const r = await fetch(url, { method: init.method, headers: init.headers, body: init.body }); return { status: r.status, ok: r.ok, text: await r.text() }; } },
+    fs: { read: async (p) => fs.readFileSync(p, "utf8"), write: async () => {} },
+    session: { id: async () => "s-stuck", root: async () => "/w/stuck-app", cwd: async () => "/w/stuck-app", info: async () => ({ state }) },
+    ui: { status: (t) => { shown = String(t ?? ""); } }, prompt: { submit: async ({ text }) => ({ text }) },
+    clock: { every: (ms, fn) => { const h = setInterval(fn, 200); timers.push(h); return { cancel: () => clearInterval(h) }; } },
+    store: { get: async (k) => store.get(k), set: async (k, v) => { store.set(k, v); }, delete: async (k) => { store.delete(k); }, keys: async () => [...store.keys()] },
+    env: { get: async (n) => env[n] },
+  };
+  await hooks["session.start"]($, { isInteractive: true }, async (e) => e);
+  await until(() => /wren/.test(shown)); // registered through the hub
+  // the last one made: a registration repeated while Telegram is still making the topic makes another, and the last holds
+  const topicNow = () => hubTg.of("createForumTopic").filter((t) => /wren · stuck-app/.test(t.name)).pop()?._thread;
+  await hooks["turn.start"]($, { text: "go", turnId: "t1" }, async (e) => e);
+  const input = { session_id: "s-stuck", tool_name: "mcp__lab__danger", tool_input: { what: "STUCK-1" }, cwd: "/w/stuck-app" };
+  const settled = hooks["classic.PermissionRequest"]?.($, input, () => new Promise((r) => {
+    const c = spawn(process.execPath, [src("scripts", "permission-request.mjs")], { env: { ...baseEnv, ...env, MYNA_PERMISSION_DELAY: "0" }, stdio: ["pipe", "pipe", "ignore"] });
+    children.push(c); let out = ""; c.stdout.on("data", (x) => (out += x)); c.on("close", () => r(out ? JSON.parse(out).hookSpecificOutput : {})); c.stdin.end(JSON.stringify(input));
+  }));
+  state = { status: "waiting", waitingFor: "permission prompt" };
+  const kb = await hubTg.keyboardWith(/STUCK-1/);
+  const said = () => hubTg.of("sendMessage").filter((m) => m.text === STUCK_ALLOWED);
+  ok(!!topicNow() && !!kb && said().length === 0, `11: the edge session's permission question is on the hub's phone (topic ${topicNow()}), nothing else said`);
+  if (kb) hubTg.tap(kb, 0, 0);
+  const r = kb && await settled;
+  ok(r?.decision?.behavior === "allow", `11: ✅ tapped → the hook answers allow (${JSON.stringify(r)})`);
+  await until(() => said().length > 0, 12000); await sleep(1500);
+  ok(said().length === 1 && said()[0].message_thread_id === topicNow() && !said()[0].disable_notification, `11: still waiting after that → one line on the hub's phone, in that session's topic (${JSON.stringify(said().map((m) => [m.message_thread_id, !!m.disable_notification]))}, topic ${topicNow()})`);
+  await hooks["session.end"]($, { reason: "prompt_input_exit", sessionId: "s-stuck" }, async (e) => e);
+  for (const h of timers) clearInterval(h);
 }
 
 // === 8. revoke: the machine's chat topics 🔒, then 401 =====================================================
