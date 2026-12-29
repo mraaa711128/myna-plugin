@@ -493,7 +493,7 @@ ok(await until(() => /🔧 Bash: npm test/.test(latest(tprog) || "")) && await u
   const unsentLines = () => { try { return fs.readFileSync(GOD_ENV.MYNA_GODMODE_UNSENT_FILE, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
   // a fake relay: what the mod's own calls need, and every answer the test wants to give (the real relay's side
   // of the "godmode-session" question is test/smoke-godmode.mjs and, in tree mode, test/smoke-tree.mjs)
-  const F = { inbox: [], asks: [], cancels: [], notices: [], progress: [], answers: new Map(), notifyStatus: 200, n: 0 };
+  const F = { inbox: [], asks: [], cancels: [], notices: [], progress: [], answers: new Map(), polled: new Set(), notifyStatus: 200, n: 0 };
   const fake = http.createServer((req, res) => {
     const json = (o, code = 200) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
     let body = ""; req.on("data", (c) => (body += c));
@@ -503,7 +503,7 @@ ok(await until(() => /🔧 Bash: npm test/.test(latest(tprog) || "")) && await u
       if (p === "/chat/take") return json({ messages: F.inbox.splice(0, 1), queued: F.inbox.length });
       if (p === "/chat/progress") { F.progress.push(b); return json({}); }
       if (p === "/ask") { F.asks.push(b); return json({ request_id: `a${++F.n}` }); }
-      if (p.startsWith("/answer/")) { const id = p.split("/").pop(); if (F.answers.has(id)) { const a = F.answers.get(id); F.answers.delete(id); return json(a); } return setTimeout(() => json({ kind: "pending" }), 100); }
+      if (p.startsWith("/answer/")) { const id = p.split("/").pop(); F.polled.add(id);if (F.answers.has(id)) { const a = F.answers.get(id); F.answers.delete(id); return json(a); } return setTimeout(() => json({ kind: "pending" }), 100); }
       if (p.startsWith("/cancel/")) { F.cancels.push(p.split("/").pop()); return json({ cancelled: true }); }
       if (p === "/notify") { F.notices.push(b); return setTimeout(() => json(F.notifyStatus === 200 ? { ok: true } : { error: "refused" }, F.notifyStatus), F.notifyDelay || 0); }
       json({});
@@ -614,12 +614,14 @@ ok(await until(() => /🔧 Bash: npm test/.test(latest(tprog) || "")) && await u
     phone("!myna:godmode-session on");
     await until(() => F.asks.length === n + 1, 8000);
     const id1 = `a${F.n}`;
+    await until(() => F.polled.has(id1)); // the mod has the question's id by now: it waits for the answer
     r = await nextReply(() => phone("!myna:godmode-session off"));
     ok(F.cancels.includes(id1) && /收回/.test(r || ""), "\"off\" while the question waits → the question is retracted too");
     n = F.asks.length;
     phone("!myna:godmode-session on");
     await until(() => F.asks.length === n + 1, 8000);
     const id2 = `a${F.n}`;
+    await until(() => F.polled.has(id2));
     await X.end("clear");
     F.answers.set(id2, { kind: "selection", value: "✅ 開" });
     await sleep(800);
